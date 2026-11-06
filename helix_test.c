@@ -412,6 +412,199 @@ static void test_last_block_tracks_writes(void)
 
 
 /* ------------------------------------------------------------------------
+ * Linking blocks: helix_get_prev_block_offset()
+ * ------------------------------------------------------------------------ */
+
+/* The first block has no previous block: ENOENT. */
+static void test_first_block_has_no_prev(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "firstprev");
+    set_device_env("0", NULL);
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    ssize_t first = helix_write(dev, "first", 5);
+    REQUIRE(first >= 0);
+    errno = 0;
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)first) == -1);
+    CHECK(errno == ENOENT);
+
+    /* Still true after more blocks are written. */
+    ssize_t second = helix_write(dev, "second", 6);
+    REQUIRE(second >= 0);
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)second) == first);
+    errno = 0;
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)first) == -1);
+    CHECK(errno == ENOENT);
+
+    helix_close(dev);
+    unlink(path);
+}
+
+/* Each block's previous block is the one written just before it. */
+static void test_prev_links_each_block(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "prevlinks");
+    set_device_env("0", NULL);
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    enum { N = 100 };
+    ssize_t offs[N];
+    unsigned char data[2000];
+    for (int i = 0; i < N; i++) {
+        size_t n = 1 + next_random() % sizeof data;
+        fill_pattern(data, n, 700 + i);
+        offs[i] = helix_write(dev, data, n);
+        REQUIRE(offs[i] >= 0);
+    }
+
+    int linked = 1;
+    for (int i = 1; i < N; i++)
+        if (helix_get_prev_block_offset(dev, (uint64_t)offs[i]) != offs[i - 1])
+            linked = 0;
+    CHECK(linked);
+
+    helix_close(dev);
+    unlink(path);
+}
+
+/* Offsets that are not blocks are rejected with EINVAL. */
+static void test_prev_of_non_block_rejected(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "prevbad");
+    set_device_env("0", NULL);
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    ssize_t a = helix_write(dev, "aaaa", 4);
+    ssize_t b = helix_write(dev, "bbbb", 4);
+    REQUIRE(a >= 0 && b > a);
+
+    errno = 0;
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)b + 1) == -1);
+    CHECK(errno == EINVAL);
+    errno = 0;
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)1 << 40) == -1);
+    CHECK(errno == EINVAL);
+
+    helix_close(dev);
+    unlink(path);
+}
+
+/*
+ * Walking back from the last block visits every block, newest first, and
+ * ends with ENOENT at the first block. This is the loop from helix.h.
+ */
+static void test_walk_back_from_last(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "walk");
+    set_device_env("0", NULL);
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    enum { N = 300 };
+    ssize_t offs[N];
+    unsigned char data[500];
+    for (int i = 0; i < N; i++) {
+        fill_pattern(data, sizeof data, 800 + i);
+        offs[i] = helix_write(dev, data, sizeof data);
+        REQUIRE(offs[i] >= 0);
+    }
+
+    int visited = 0, in_order = 1, contents_ok = 1;
+    ssize_t off = helix_get_last_block_offset(dev);
+    while (off >= 0) {
+        int expect = N - 1 - visited;               /* newest first */
+        if (visited >= N || off != offs[expect]) {
+            in_order = 0;
+            break;
+        }
+        fill_pattern(data, sizeof data, 800 + expect);
+        if (!block_matches(dev, off, data, sizeof data))
+            contents_ok = 0;
+        visited++;
+        off = helix_get_prev_block_offset(dev, (uint64_t)off);
+    }
+    int walk_errno = errno;
+    CHECK(in_order);
+    CHECK(contents_ok);
+    CHECK(visited == N);
+    CHECK(walk_errno == ENOENT);                    /* stopped at the first block */
+
+    helix_close(dev);
+    unlink(path);
+}
+
+/* Failed writes are not blocks: the chain links only successful writes. */
+static void test_prev_skips_failed_writes(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "prevfaults");
+    set_device_env("0.4", "21");
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    enum { N = 200 };
+    ssize_t offs[N];
+    unsigned char data[3000];
+    int faults = 0;
+    for (int i = 0; i < N; i++) {
+        fill_pattern(data, sizeof data, 900 + i);
+        offs[i] = write_with_retry(dev, data, sizeof data, &faults);
+        REQUIRE(offs[i] >= 0);
+    }
+    CHECK(faults > 0);                              /* there were failures to skip */
+
+    int linked = 1;
+    for (int i = 1; i < N; i++)
+        if (helix_get_prev_block_offset(dev, (uint64_t)offs[i]) != offs[i - 1])
+            linked = 0;
+    CHECK(linked);
+
+    helix_close(dev);
+    unlink(path);
+}
+
+/* The chain survives reopening, and new blocks link to the old last block. */
+static void test_prev_survives_reopen(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "prevreopen");
+    set_device_env("0", NULL);
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    ssize_t a = helix_write(dev, "one", 3);
+    ssize_t b = helix_write(dev, "two", 3);
+    REQUIRE(a >= 0 && b > a);
+    helix_close(dev);
+
+    /* Failed writes at the end of the strand must not break the chain either. */
+    set_device_env("1", "22");
+    dev = helix_open(path);
+    REQUIRE(dev != NULL);
+    for (int i = 0; i < 10; i++)
+        CHECK(helix_write(dev, "lost", 4) == -1);
+    helix_close(dev);
+
+    set_device_env("0", NULL);
+    dev = helix_open(path);
+    REQUIRE(dev != NULL);
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)b) == a);
+    ssize_t c = helix_write(dev, "three", 5);
+    REQUIRE(c > b);
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)c) == b);
+    helix_close(dev);
+    unlink(path);
+}
+
+
+/* ------------------------------------------------------------------------
  * Escaping: data that looks like the device's own framing
  * ------------------------------------------------------------------------ */
 
@@ -568,6 +761,51 @@ static void test_damaged_block_rejected(void)
     CHECK(errno == EINVAL);
     CHECK(block_matches(dev, a, first, sizeof first));       /* the first block is fine */
     CHECK(helix_get_last_block_offset(dev) == a);            /* damaged block isn't "last" */
+    helix_close(dev);
+    unlink(path);
+}
+
+
+/*
+ * The CRC covers the previous-block offset too: a damaged PREV field makes the
+ * block invalid instead of silently pointing somewhere wrong.
+ * (Modifies the raw image: see the note at the top of this file.)
+ */
+static void test_damaged_prev_rejected(void)
+{
+    char path[128];
+    make_image_path(path, sizeof path, "damagedprev");
+    set_device_env("0", NULL);
+    helix_t *dev = helix_open(path);
+    REQUIRE(dev != NULL);
+
+    /*
+     * The first block is at offset 0, so the second block's PREV field is 0,
+     * stored as eight 0x00 bytes right after MAGIC (4 bytes) and LENGTH (4
+     * bytes, here 100 = 64 00 00 00, which need no escaping).
+     */
+    unsigned char data[100];
+    fill_pattern(data, sizeof data, 10);
+    ssize_t a = helix_write(dev, data, sizeof data);
+    ssize_t b = helix_write(dev, data, sizeof data);
+    REQUIRE(a == 0 && b > a);
+    REQUIRE(helix_get_prev_block_offset(dev, (uint64_t)b) == 0);
+    helix_close(dev);
+
+    FILE *f = fopen(path, "r+b");
+    REQUIRE(f != NULL);
+    REQUIRE(fseek(f, (long)b + 8, SEEK_SET) == 0);     /* first byte of PREV */
+    REQUIRE(fgetc(f) == 0x00);
+    REQUIRE(fseek(f, (long)b + 8, SEEK_SET) == 0);
+    fputc(0x01, f);                                     /* PREV would now say 1 */
+    fclose(f);
+
+    dev = helix_open(path);
+    REQUIRE(dev != NULL);
+    errno = 0;
+    CHECK(helix_get_prev_block_offset(dev, (uint64_t)b) == -1);
+    CHECK(errno == EINVAL);                             /* not a block any more */
+    CHECK(helix_get_last_block_offset(dev) == a);
     helix_close(dev);
     unlink(path);
 }
@@ -875,10 +1113,17 @@ static const struct test tests[] = {
     TEST(test_non_block_offsets_rejected),
     TEST(test_offsets_increase_and_expand),
     TEST(test_last_block_tracks_writes),
+    TEST(test_first_block_has_no_prev),
+    TEST(test_prev_links_each_block),
+    TEST(test_prev_of_non_block_rejected),
+    TEST(test_walk_back_from_last),
+    TEST(test_prev_skips_failed_writes),
+    TEST(test_prev_survives_reopen),
     TEST(test_all_byte_values),
     TEST(test_data_containing_magic),
     TEST(test_magic_only_at_block_starts),
     TEST(test_damaged_block_rejected),
+    TEST(test_damaged_prev_rejected),
     TEST(test_blocks_survive_reopen),
     TEST(test_blocks_survive_crash),
     TEST(test_faults_store_nothing),

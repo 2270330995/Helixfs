@@ -18,12 +18,15 @@
  * ----------------
  * Every block on the strand looks like this:
  *
- *     MAGIC | LENGTH | CRC32 | DATA | ECC
+ *     MAGIC | LENGTH | PREV | CRC32 | DATA | ECC
  *
  *     MAGIC   4 bytes: A5 48 4C 58 (0xA5 then "HLX"). Marks the start of a block.
  *     LENGTH  4 bytes, little-endian: the number of DATA bytes (1..65536).
- *     CRC32   4 bytes, little-endian: CRC-32 (IEEE) of the LENGTH bytes followed
- *             by the DATA bytes.
+ *     PREV    8 bytes, little-endian: the offset of the block written just
+ *             before this one, or NO_PREV (all ones) for the first block.
+ *             Failed writes are not blocks, so PREV skips over them.
+ *     CRC32   4 bytes, little-endian: CRC-32 (IEEE) of the LENGTH and PREV
+ *             bytes followed by the DATA bytes.
  *     DATA    the caller's bytes.
  *     ECC     error-correction bytes, about 1.56 x the size of DATA. A real
  *             device would store erasure-coding parity here so it could repair
@@ -34,8 +37,8 @@
  * --------
  * The magic number must appear on the strand ONLY at the start of a block.
  * Since the magic number begins with the byte 0xA5, it is enough to make sure
- * 0xA5 never appears anywhere else. So everything after MAGIC (LENGTH, CRC32,
- * DATA, and ECC) is "escaped" as it is written:
+ * 0xA5 never appears anywhere else. So everything after MAGIC (LENGTH, PREV,
+ * CRC32, DATA, and ECC) is "escaped" as it is written:
  *
  *     0xA5  is stored as  0xDB 0x01
  *     0xDB  is stored as  0xDB 0x02     (0xDB is the escape byte itself)
@@ -74,7 +77,9 @@
 /* The block format (see the comment at the top of this file). */
 static const unsigned char MAGIC[4] = { 0xA5, 'H', 'L', 'X' };
 #define MAGIC_LEN    4
-#define HEADER_LEN   8          /* LENGTH + CRC32, before escaping */
+#define HEADER_LEN   16         /* LENGTH + PREV + CRC32, before escaping */
+#define CRC_OFFSET   12         /* where CRC32 sits in the header; it covers the bytes before it */
+#define NO_PREV      UINT64_MAX /* PREV value of the first block on the strand */
 #define ESC          0xDB       /* escape byte */
 #define ESC_MAGIC    0x01       /* ESC ESC_MAGIC stands for 0xA5 */
 #define ESC_ESC      0x02       /* ESC ESC_ESC   stands for 0xDB */
@@ -139,15 +144,23 @@ static int chance(double p)
     return (double)rand() / ((double)RAND_MAX + 1) < p;
 }
 
-/* Store v in p[0..4) in little-endian order, and read it back. */
-static void put_le32(unsigned char *p, uint32_t v)
+/*
+ * Store an n-byte value in p[0..n) in little-endian order (least significant
+ * byte first), and read it back. Spelling out the byte order makes the image
+ * file the same on every machine.
+ */
+static void put_le(unsigned char *p, uint64_t v, int n)
 {
-    p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = v >> 24;
+    for (int i = 0; i < n; i++)
+        p[i] = (unsigned char)(v >> (8 * i));
 }
 
-static uint32_t get_le32(const unsigned char *p)
+static uint64_t get_le(const unsigned char *p, int n)
 {
-    return p[0] | (p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint64_t v = 0;
+    for (int i = 0; i < n; i++)
+        v |= (uint64_t)p[i] << (8 * i);
+    return v;
 }
 
 /*
@@ -213,19 +226,21 @@ static void append_to_strand(helix_t *dev, const unsigned char *bytes, size_t n)
  * ------------------------------------------------------------------------ */
 
 /*
- * Build the complete on-strand form of a block holding data[0..count).
+ * Build the complete on-strand form of a block holding data[0..count), whose
+ * previous block is at offset prev (NO_PREV if none).
  * Returns a malloc'ed buffer; sets *total to its length and *frame_len to the
  * length of the part before ECC (MAGIC through DATA).
  */
-static unsigned char *encode_block(const unsigned char *data, size_t count,
+static unsigned char *encode_block(const unsigned char *data, size_t count, uint64_t prev,
                                    size_t *total, size_t *frame_len)
 {
-    /* Header: LENGTH, then CRC32 of LENGTH + DATA. */
+    /* Header: LENGTH, PREV, then CRC32 of LENGTH + PREV + DATA. */
     unsigned char header[HEADER_LEN];
-    put_le32(header, (uint32_t)count);
-    uint32_t crc = crc32_update(0, header, 4);
+    put_le(header, count, 4);
+    put_le(header + 4, prev, 8);
+    uint32_t crc = crc32_update(0, header, CRC_OFFSET);
     crc = crc32_update(crc, data, count);
-    put_le32(header + 4, crc);
+    put_le(header + CRC_OFFSET, crc, 4);
 
     /* ECC placeholder bytes. */
     size_t ecc_len = count * ECC_PERCENT / 100 + (size_t)(rand() % (MAX_JITTER + 1));
@@ -250,14 +265,16 @@ static unsigned char *encode_block(const unsigned char *data, size_t count,
 
 /*
  * Decode the block at strand offset `offset`. If buf is not NULL, copy its
- * data into buf (which holds bufsize bytes).
+ * data into buf (which holds bufsize bytes). If prev is not NULL, store the
+ * block's PREV field in *prev.
  *
  * Returns the block's data length, or -1 with errno set:
  *   EINVAL if there is no complete, correct block at offset;
  *   ERANGE if the block is larger than bufsize.
  * Never reads the ECC: only MAGIC through DATA are needed.
  */
-static ssize_t decode_block(helix_t *dev, uint64_t offset, unsigned char *buf, size_t bufsize)
+static ssize_t decode_block(helix_t *dev, uint64_t offset, unsigned char *buf, size_t bufsize,
+                            uint64_t *prev)
 {
     if (offset >= dev->length) {
         errno = EINVAL;
@@ -280,23 +297,25 @@ static ssize_t decode_block(helix_t *dev, uint64_t offset, unsigned char *buf, s
         goto done;
     size_t pos = MAGIC_LEN;
 
-    /* LENGTH and CRC32. */
+    /* LENGTH, PREV, and CRC32. */
     unsigned char header[HEADER_LEN];
     if (unescape_from(raw, avail, &pos, header, HEADER_LEN) < 0)
         goto done;
-    uint32_t len = get_le32(header);
-    uint32_t stored_crc = get_le32(header + 4);
+    uint32_t len = (uint32_t)get_le(header, 4);
+    uint32_t stored_crc = (uint32_t)get_le(header + CRC_OFFSET, 4);
     if (len < 1 || len > HELIX_MAX_BLOCK_SIZE)
         goto done;
 
     /* DATA, checked against the CRC. */
     if (unescape_from(raw, avail, &pos, data, len) < 0)
         goto done;
-    uint32_t crc = crc32_update(crc32_update(0, header, 4), data, len);
+    uint32_t crc = crc32_update(crc32_update(0, header, CRC_OFFSET), data, len);
     if (crc != stored_crc)
         goto done;
 
-    /* A good block. Hand back the data if the caller wants it. */
+    /* A good block. Hand back what the caller asked for. */
+    if (prev != NULL)
+        *prev = get_le(header + 4, 8);
     if (buf != NULL) {
         if (len > bufsize) {
             errno = ERANGE;
@@ -331,7 +350,7 @@ static ssize_t find_last_block(helix_t *dev)
         if (pread(dev->fd, chunk, n, (off_t)start) != (ssize_t)n)
             break;
         for (size_t i = n; i-- > 0; ) {
-            if (chunk[i] == MAGIC[0] && decode_block(dev, start + i, NULL, 0) >= 0) {
+            if (chunk[i] == MAGIC[0] && decode_block(dev, start + i, NULL, 0, NULL) >= 0) {
                 found = (ssize_t)(start + i);
                 break;
             }
@@ -380,7 +399,9 @@ ssize_t helix_write(helix_t *dev, const void *buf, size_t count)
     }
 
     size_t total, frame_len;
-    unsigned char *block = encode_block(buf, count, &total, &frame_len);
+    /* The new block points back at the current last block. */
+    uint64_t prev = dev->last_block >= 0 ? (uint64_t)dev->last_block : NO_PREV;
+    unsigned char *block = encode_block(buf, count, prev, &total, &frame_len);
     uint64_t start = dev->length;
 
     if (chance(dev->fault_rate)) {
@@ -404,12 +425,24 @@ ssize_t helix_write(helix_t *dev, const void *buf, size_t count)
 
 ssize_t helix_read(helix_t *dev, void *buf, uint64_t offset, size_t bufsize)
 {
-    return decode_block(dev, offset, buf, bufsize);
+    return decode_block(dev, offset, buf, bufsize, NULL);
 }
 
 ssize_t helix_get_block_size(helix_t *dev, uint64_t offset)
 {
-    return decode_block(dev, offset, NULL, 0);
+    return decode_block(dev, offset, NULL, 0, NULL);
+}
+
+ssize_t helix_get_prev_block_offset(helix_t *dev, uint64_t offset)
+{
+    uint64_t prev;
+    if (decode_block(dev, offset, NULL, 0, &prev) < 0)
+        return -1;                      /* errno is EINVAL: not a block */
+    if (prev == NO_PREV) {
+        errno = ENOENT;                 /* the first block has no previous block */
+        return -1;
+    }
+    return (ssize_t)prev;
 }
 
 ssize_t helix_get_last_block_offset(helix_t *dev)
