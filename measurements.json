@@ -1,0 +1,77 @@
+{
+  "fault_rate": 0.05,
+  "helix_seed": 42,
+  "workload": "1 MiB file; repeated same-content 4 KiB pwrite at offset 0",
+  "mount_samples": 5,
+  "results": [
+    {
+      "overwrites": 10,
+      "cumulative_file_bytes": 1089536,
+      "live_file_bytes": 1048576,
+      "image_bytes": 3210956,
+      "space_amplification": 2.9470857319078947,
+      "mount_ms": [
+        21.379000041633844,
+        23.40558310970664,
+        24.42829217761755,
+        25.986083783209324,
+        21.890750154852867
+      ],
+      "mount_min_ms": 21.379000041633844,
+      "mount_median_ms": 23.40558310970664,
+      "filesystem_mount_reads": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    {
+      "overwrites": 1000,
+      "cumulative_file_bytes": 5144576,
+      "live_file_bytes": 1048576,
+      "image_bytes": 16765654,
+      "space_amplification": 3.2588990812848326,
+      "mount_ms": [
+        23.311042226850986,
+        26.65316592901945,
+        24.907042272388935,
+        23.525125347077847,
+        28.099582996219397
+      ],
+      "mount_min_ms": 23.311042226850986,
+      "mount_median_ms": 24.907042272388935,
+      "filesystem_mount_reads": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ]
+    },
+    {
+      "overwrites": 5000,
+      "cumulative_file_bytes": 21528576,
+      "live_file_bytes": 1048576,
+      "image_bytes": 71554551,
+      "space_amplification": 3.3237010659692494,
+      "mount_ms": [
+        27.866041753441095,
+        23.096750024706125,
+        22.53504190593958,
+        22.70274981856346,
+        21.615542005747557
+      ],
+      "mount_min_ms": 21.615542005747557,
+      "mount_median_ms": 22.70274981856346,
+      "filesystem_mount_reads": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ]
+    }
+  ]
+}

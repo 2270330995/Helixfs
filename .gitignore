@@ -1,0 +1,8 @@
+*.o
+*.img
+helixfs
+helix_test
+crash_test
+store_crash_test
+__pycache__/
+.DS_Store
