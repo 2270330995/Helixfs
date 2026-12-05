@@ -13,8 +13,8 @@
 #include <unistd.h>
 #include "helixfs_store.h"
 
-#define NAME_MAX_HFS 255
-#define DIRENT_BYTES 272
+#define NAME_MAX_HFS 255 //Maximum filename length 
+#define DIRENT_BYTES 272 //Size of one serialized directory entry 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE 1
 #endif
@@ -22,27 +22,35 @@
 /* Open handles also keep unlinked files usable until their last close.
  * They never keep dead inodes in the persistent inode map.
  */
-struct handle {
-    struct hfs_inode inode;
-    int unlinked;
-    struct handle *next;
+struct handle { //Each handle represents an open file. 
+    struct hfs_inode inode; //An in-memory copy of the file's inode 
+    int unlinked; //whether the file has been removed from the persistent file system 
+    struct handle *next; //Pointer to the next open handle in our linked list 
 };
+//Holds the overall inumber state of one mounted file system. 
 struct helixfs {
-    struct hfs store;
-    struct handle *handles;
+    struct hfs store; //Storage state 
+    struct handle *handles; //Head of the linked list of currently open file handlers 
 };
+//One entry maps a file name to an inode number. 
 struct entry { uint64_t ino; char name[NAME_MAX_HFS + 1]; };
+//A directory holds the number of entries and a pointer to an allocated array of those entries. 
 struct directory { size_t count; struct entry *entries; };
 
+//Retrieves the pointer to our mounted file system's in-memory state, which is also a pointer to a helixfs struct. 
 static struct helixfs *current_fs(void)
 {
     return fuse_get_context()->private_data;
 }
+//Marks that the file's content or directory entries changed. Updates the modification time and status change time. 
 static void changed(struct hfs_inode *n)
 {
     clock_gettime(CLOCK_REALTIME, &n->ctime);
     n->mtime = n->ctime;
 }
+/* Receives one updated inode, then scans the entire handle list. 
+ * Every handle with that inode number gets a new copy.
+ * One inode can have multiple open handles. */
 static void update_handles(struct helixfs *fs, const struct hfs_inode *n,
                             int unlinked)
 {
@@ -527,8 +535,10 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     struct helixfs fs = {0};
+    //opens helix device
     fs.store.dev = helix_open(argv[1]);
     if (!fs.store.dev) { perror("helix_open"); return EXIT_FAILURE; }
+    //load/initialize file system
     int result = hfs_load(&fs.store);
     if (result < 0) {
         fprintf(stderr, "helixfs: initialization failed: %s\n", strerror(-result));
@@ -539,10 +549,13 @@ int main(int argc, char **argv)
                 (unsigned long long)fs.store.reads);
     char **args = calloc((size_t)argc + 1, sizeof(*args));
     if (!args) { perror("calloc"); helix_close(fs.store.dev); return EXIT_FAILURE; }
+    //prepare fuse arguements
     int count = 0;
     args[count++] = argv[0]; args[count++] = "-s";
     for (int i = 2; i < argc; ++i) args[count++] = argv[i];
+    //calls fuse_main() with the callback table and the filesystem state
     result = fuse_main(count, args, &operations, &fs);
+    //clean up
     while (fs.handles) {
         struct handle *next = fs.handles->next;
         free(fs.handles); fs.handles = next;
